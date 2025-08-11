@@ -1,0 +1,456 @@
+from tkinter import *
+from tkinter import filedialog, messagebox, END
+import tkinter as tk
+from PIL import Image, ImageTk
+import os
+from cryptography.fernet import Fernet
+from Crypto.Cipher import AES, DES
+from Crypto.Util.Padding import pad, unpad
+import cv2
+import numpy as np
+import os
+import hashlib
+import base64
+
+def generate_key(quote, key_size=32):
+    # Create a hash from the quote
+    hashed_quote = hashlib.sha256(quote.encode('utf-8')).digest()
+    
+    # For a different key length, use the first key_size bytes
+    key = hashed_quote[:key_size]
+    
+    # Encode the key in base64 for easy use/storage
+    key_b64 = base64.b64encode(key).decode('utf-8')
+    
+    return key_b64
+
+def generate_and_save_key():
+    """Generate a key based on the entered text and save it."""
+    quote = key_entry.get().strip()
+    if not quote:
+        messagebox.showerror("Error", "Key field is empty!")
+        return
+        
+    try:
+        key = generate_key(quote)
+        messagebox.showinfo("Success", "Key generated successfully!")
+    except Exception as e:
+        messagebox.showerror("Error", f"Failed to generate key: {str(e)}")
+
+selected_image_path = None  # Global variable to store the opened image path
+
+def verify_key():
+    """Extract and verify the key stored inside the selected image."""
+    global selected_image_path
+    if not selected_image_path:
+        messagebox.showerror("Error", "No image selected!")
+        return
+    
+    # Get the entered key from the key_entry field
+    entered_key = key_entry.get().strip()
+    if not entered_key:
+        messagebox.showwarning("Warning", "Key field is empty!")
+        return
+    
+    try:
+        # Generate key from the entered text
+        generated_key = generate_key(entered_key)
+        
+        # Extract stored key from the image
+        extracted_key = decode_image(selected_image_path)
+        if not extracted_key:
+            return
+        
+        # Debug output - remove in production
+        print(f"Verification - Extracted key: {extracted_key}")
+        print(f"Verification - Generated key: {generated_key}")
+        
+        # Compare the extracted key with the generated key
+        if extracted_key.strip() == generated_key.strip():
+            messagebox.showinfo("Success", "Key verified successfully!")
+            return True
+        else:
+            messagebox.showerror("Error", "Incorrect Key! Text does not match the stored key.")
+            return False
+            
+    except Exception as e:
+        messagebox.showerror("Error", f"Verification error: {str(e)}")
+        return False
+
+#Data Encyption       
+def text_to_binary(text):
+    """Convert text to binary string."""
+    try:
+        return ''.join(format(ord(char), '08b') for char in text)
+    except Exception as e:
+        print(f"Error in text_to_binary: {str(e)}")
+        raise e
+
+def encrypt_data(message, quote, algorithm='AES'):
+
+    # Generate a key from the provided quote
+    full_key = generate_key(quote)
+
+    # Truncate the key based on the encryption algorithm
+    if algorithm == 'AES':
+        key = base64.b64decode(full_key)[:32]  # AES requires a 32-byte key
+        iv = os.urandom(16)  # AES IV size
+    elif algorithm == 'DES':
+        key = base64.b64decode(full_key)[:8]  # DES requires an 8-byte key
+        iv = os.urandom(8)  # DES IV size
+    else:
+        raise ValueError("Unsupported encryption algorithm. Use 'AES' or 'DES'.")
+
+    # Initialize Cipher
+    if algorithm == 'AES':
+        cipher = AES.new(key, AES.MODE_CBC, iv=iv)
+    elif algorithm == 'DES':
+        cipher = DES.new(key, DES.MODE_CBC, iv=iv)
+
+    # Encrypt message after padding
+    encrypted_data = cipher.encrypt(pad(message.encode(), AES.block_size if algorithm == 'AES' else DES.block_size))
+
+    # Convert encrypted data to binary
+    encrypted_binary = text_to_binary(base64.b64encode(encrypted_data).decode('utf-8'))
+
+    # Convert IV to base64 for easy storage
+    iv_b64 = base64.b64encode(iv).decode('utf-8')
+
+    return encrypted_binary, iv_b64
+
+def binary_to_text(binary_data):
+    """Convert binary string to text with padding-safe byte conversion."""
+    if len(binary_data) % 8 != 0:
+        binary_data = binary_data[:len(binary_data) - (len(binary_data) % 8)]
+    bytes_list = [int(binary_data[i:i+8], 2) for i in range(0, len(binary_data), 8)]
+    return bytes(bytearray(bytes_list)).decode(errors='ignore')  # Safe decode
+
+     
+import re
+
+def decrypt_data(encrypted_binary, iv_b64, quote, algorithm='AES'):
+    """Decrypt the binary data using the provided key and IV."""
+    full_key = generate_key(quote)
+
+    if algorithm == 'AES':
+        key = base64.b64decode(full_key)[:32]
+    elif algorithm == 'DES':
+        key = base64.b64decode(full_key)[:8]
+    else:
+        raise ValueError("Unsupported algorithm")
+
+    # Convert binary to base64 text
+    full_b64_text = binary_to_text(encrypted_binary)
+
+    # Use regex to split into two valid base64 parts
+    matches = re.findall(r'[A-Za-z0-9+/]+={0,2}', full_b64_text)
+    if len(matches) >= 2:
+        encrypted_b64 = matches[0] + ("=" * (4 - len(matches[0]) % 4))  # pad if needed
+        iv_b64 = matches[1] + ("=" * (4 - len(matches[1]) % 4))
+    else:
+        raise ValueError("Could not separate encrypted data and IV.")
+
+    try:
+        encrypted_bytes = base64.b64decode(encrypted_b64)
+        iv = base64.b64decode(iv_b64)
+
+        if algorithm == 'AES' and len(iv) != 16:
+            iv = iv[:16] if len(iv) > 16 else iv + b'\x00' * (16 - len(iv))
+        elif algorithm == 'DES' and len(iv) != 8:
+            iv = iv[:8] if len(iv) > 8 else iv + b'\x00' * (8 - len(iv))
+    except Exception as e:
+        raise ValueError(f"Failed to decode base64 components: {str(e)}")
+
+    # Decrypt
+    if algorithm == 'AES':
+        cipher = AES.new(key, AES.MODE_CBC, iv=iv)
+    else:
+        cipher = DES.new(key, DES.MODE_CBC, iv=iv)
+
+    decrypted_data = unpad(cipher.decrypt(encrypted_bytes), AES.block_size if algorithm == 'AES' else DES.block_size)
+    return decrypted_data.decode('utf-8')
+
+selected_image_path = None
+img_with_hidden_data = None  # NEW: store image with embedded data
+
+def hide_data_in_image(image_path, secret_message, output_path):
+    # Validate inputs
+    if not image_path:
+        messagebox.showerror("Error", "No image selected!")
+        return
+
+    if not secret_message:
+        messagebox.showerror("Error", "No secret message to hide!")
+        return
+
+    # Get the key from the entry field
+    key_text = key_entry.get().strip()
+    if not key_text:
+        messagebox.showerror("Error", "Please enter a key!")
+        return
+
+    try:
+        # Generate key from entered text
+        generated_key = generate_key(key_text)
+
+        # Encrypt the message
+        encrypted_binary, iv_b64 = encrypt_data(secret_message, key_text)
+
+        # Convert key to binary and add delimiter
+        binary_key = text_to_binary(generated_key) + "0000000000000000"
+
+        # Add delimiter after encrypted text
+        encrypted_binary += "0000000000000000"
+
+        # Convert IV to binary and add end marker
+        binary_iv = text_to_binary(iv_b64) + "1111111111111110"
+
+        # Complete binary message to embed
+        complete_binary = binary_key + encrypted_binary + binary_iv
+
+        # Open and prepare the image
+        img = Image.open(image_path)
+
+        # Check if image is large enough
+        if img.width * img.height * 3 < len(complete_binary):
+            messagebox.showerror("Error", "Image too small for the message!")
+            return
+
+        # Embed data in image
+        data_index = 0
+        pixels = img.load()
+
+        for y in range(img.size[1]):
+            for x in range(img.size[0]):
+                if data_index < len(complete_binary):
+                    r, g, b = pixels[x, y]
+                    r = (r & ~1) | int(complete_binary[data_index])
+                    data_index += 1
+
+                    if data_index < len(complete_binary):
+                        g = (g & ~1) | int(complete_binary[data_index])
+                        data_index += 1
+
+                    if data_index < len(complete_binary):
+                        b = (b & ~1) | int(complete_binary[data_index])
+                        data_index += 1
+
+                    pixels[x, y] = (r, g, b)
+                else:
+                    break
+            if data_index >= len(complete_binary):
+                break
+
+        # Save image only if output_path is provided (optional for hide button)
+        if output_path:
+            img.save(output_path)
+            messagebox.showinfo("Success", f"Data hidden successfully in:\n{output_path}")
+        else:
+            messagebox.showinfo("Success", "Data hidden in memory. Click 'Save Image' to store it.")
+
+        # Store the modified image globally so it can be saved later
+        global modified_image
+        modified_image = img
+
+    except Exception as e:
+        messagebox.showerror("Error", f"Failed to hide data: {str(e)}")
+
+
+def decode_image(image_path, show_message=False):
+    """Extract key and hidden text from the image."""
+    if not image_path:
+        messagebox.showerror("Error", "No image selected!")
+        return ""
+
+    try:
+        image = Image.open(image_path)
+        pixels = list(image.getdata())
+
+        binary_message = ""
+        for pixel in pixels:
+            for i in range(3):
+                binary_message += str(pixel[i] & 1)
+            if len(binary_message) > 100 and "1111111111111110" in binary_message[-20:]:
+                break
+
+        key_end = binary_message.find("0000000000000000")
+        if key_end == -1:
+            if show_message:
+                messagebox.showerror("Error", "No hidden data found!")
+            return ""
+
+        text_start = key_end + 16
+        text_end = binary_message.find("1111111111111110", text_start)
+        if text_end == -1:
+            second_delim = binary_message.find("0000000000000000", text_start)
+            if second_delim != -1:
+                text_end = second_delim
+            else:
+                if show_message:
+                    messagebox.showerror("Error", "Corrupted data!")
+                return ""
+
+        binary_key = binary_message[:key_end]
+        binary_text = binary_message[text_start:text_end]
+
+        iv_start = text_end + 16
+        end_marker_pos = binary_message.find("1111111111111110", iv_start)
+        binary_iv = ""
+        if end_marker_pos != -1:
+            binary_iv = binary_message[iv_start:end_marker_pos]
+
+        extracted_key = binary_to_text(binary_key)
+
+        if show_message:
+            entered_key = key_entry.get().strip()
+            if not entered_key:
+                messagebox.showerror("Error", "Key is required!")
+                return extracted_key
+
+            generated_key = generate_key(entered_key)
+            if extracted_key != generated_key:
+                messagebox.showerror("Error", "Incorrect Key!")
+                return extracted_key
+
+            try:
+                if binary_iv:
+                    iv_b64 = binary_to_text(binary_iv)
+                else:
+                    iv = b'\x00' * 16
+                    iv_b64 = base64.b64encode(iv).decode('utf-8')
+
+                try:
+                    decoded_iv = base64.b64decode(iv_b64)
+                    if len(decoded_iv) != 16:
+                        decoded_iv = decoded_iv[:16] if len(decoded_iv) > 16 else decoded_iv + b'\x00' * (16 - len(decoded_iv))
+                        iv_b64 = base64.b64encode(decoded_iv).decode('utf-8')
+                except:
+                    iv_b64 = base64.b64encode(b'\x00' * 16).decode('utf-8')
+
+                decrypted_text = decrypt_data(binary_text, iv_b64, entered_key)
+                text1.delete("1.0", END)
+                text1.insert("1.0", decrypted_text)
+                messagebox.showinfo("Success", "Data extracted!")
+            except Exception as e:
+                messagebox.showerror("Error", f"Failed to decrypt: {str(e)}")
+                
+            print("🔍 Raw binary_text extracted:", binary_text[:128])  # first 128 bits
+            print("🔍 Base64 text before decode:", binary_to_text(binary_text)[:64])
+
+        return extracted_key
+
+    except Exception as e:
+        if show_message:
+            messagebox.showerror("Error", f"Error processing image: {str(e)}")
+        return ""
+
+   
+def show_data():
+    """Extract and display the hidden text from the selected image."""
+    global selected_image_path
+    if not selected_image_path:
+        messagebox.showerror("Error", "No image selected!")
+        return
+
+    entered_key = key_entry.get().strip()
+    if not entered_key:
+        messagebox.showwarning("Warning", "Key field is empty!")
+        return
+
+    # Extract the data directly - no need to call verify_key separately
+    decode_image(selected_image_path, show_message=True)
+        
+root = Tk()
+root.title("Image Steganography Tool")
+root.geometry("700x500+250+180")
+root.resizable(False, False)
+root.configure(bg="#00204d")
+
+# Global Variables
+selected_image_path = None
+
+def open_image():
+    """Open an image file and display it in the GUI."""
+    global selected_image_path
+    file_path = filedialog.askopenfilename(filetypes=[("Image Files", "*.png;*.jpg;*.jpeg")])
+    if file_path:
+        selected_image_path = file_path
+        img = Image.open(file_path)
+        img = img.resize((320, 250), Image.LANCZOS)
+        img = ImageTk.PhotoImage(img) 
+        lb1.config(image=img)
+        lb1.image = img
+        
+def save_image():
+    global modified_image
+
+    if modified_image:
+        # Ask user where to save the image
+        output_path = filedialog.asksaveasfilename(defaultextension=".png",
+                                                   filetypes=[("PNG files", "*.png")])
+        if output_path:
+            try:
+                modified_image.save(output_path)
+                messagebox.showinfo("Success", f"Image saved successfully at:\n{output_path}")
+            except Exception as e:
+                messagebox.showerror("Error", f"Failed to save image: {str(e)}")
+        else:
+            messagebox.showinfo("Cancelled", "Image save operation cancelled.")
+    else:
+        messagebox.showerror("Error", "No image to save. Please hide data first.")
+
+# Icon
+image_icon = PhotoImage(file="Medicaps_Logo_New.png")
+root.iconphoto(False, image_icon)
+
+# Logo
+Label(root, text="A Steganography Tool", bg="#00204d", fg="#ffa58c", font="GreatVibes 20 bold").place(x=20, y=20)
+
+# First Frame - Image Preview
+f = Frame(root, bd=3, bg="Black", width=340, height=280, relief=GROOVE)
+f.place(x=10, y=80)
+
+lb1 = Label(f, bg="Black")
+lb1.place(x=10, y=10)
+
+# Second Frame - Text and Key Input
+f2 = Frame(root, bd=3, bg="#cddcdf", width=340, height=280)
+f2.place(x=350, y=80)
+
+# Text Input
+Label(f2, text="Text:", font="Robote 10 bold", bg="#cddcdf", fg="black").place(x=5, y=10)
+text1 = Text(f2, font="Robote 12", bg="#eeefea", fg="Black")
+text1.place(x=10, y=35, width=320, height=120)
+
+scrollbar1 = Scrollbar(f2)
+scrollbar1.place(x=320, y=30, height=120)
+scrollbar1.configure(command=text1.yview)
+text1.configure(yscrollcommand=scrollbar1.set)
+
+# Key Input
+Label(f2, text="Key:", font="Robote 10 bold", bg="#cddcdf", fg="black").place(x=5, y=160)
+key_entry = Entry(f2, font="Robote 12", bg="#eeefea", fg="black", width=34, show="*")
+key_entry.place(x=10, y=185)
+
+Button(f2, text="Generate & Save Key", command=generate_and_save_key, bg="white", fg="black", font="Robote 10 bold").place(x=25, y=225)
+Button(f2, text="Verify Key", command=verify_key, bg="white", fg="black", font="Robote 10 bold").place(x=210, y=225)
+
+# Third Frame - Image Controls
+f3 = Frame(root, bd=3, bg="#00204d", width=330, height=100, relief=GROOVE)
+f3.place(x=10, y=370)
+
+Button(f3, text="Open Image", command=open_image, width=10, height=2, font="Arial 14 bold", bg="#cddcdf").place(x=20, y=30)
+Button(f3, text="Save Image", command=save_image, width=10, height=2, font="Arial 14 bold", bg="#cddcdf").place(x=180, y=30)
+Label(f3, text="Picture, Image, Photo File", bg="#00204d", fg="#ffa58c").place(x=20, y=5)
+
+# Fourth Frame - Encryption & Decryption
+f4 = Frame(root, bd=3, bg="#00204d", width=330, height=100, relief=GROOVE)
+f4.place(x=360, y=370)
+
+Button(f4, text="Hide Data", command=lambda: hide_data_in_image(selected_image_path, text1.get("1.0", END).strip(), None), width=10, height=2, font="Arial 14 bold", bg="#cddcdf").place(x=20, y=30)
+Button(f4, text="Show Data", command=show_data, width=10, height=2, font="Arial 14 bold", bg="#cddcdf").place(x=180, y=30)
+
+Label(f4, text="Picture, Image, Photo File", bg="#00204d", fg="#ffa58c").place(x=20, y=5)
+
+root.mainloop()
+
